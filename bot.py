@@ -146,7 +146,7 @@ def release_message(project, release, assets):
     status = "🧪 نسخه آزمایشی (Pre-release)" if release.get("prerelease") else "✅ نسخه رسمی (Stable)"
     date = html.escape(release.get("published_at") or release.get("created_at") or "نامشخص")
     url = html.escape(release.get("html_url") or "", quote=True)
-    changes = html.escape((release.get("body") or "").strip() or "توضیحات تغییرات برای این نسخه ثبت نشده است.")
+    raw_changes = (release.get("body") or "").strip() or "توضیحات تغییرات برای این نسخه ثبت نشده است."\n    if len(raw_changes) > 2400:\n        raw_changes = raw_changes[:2400].rsplit("\\n", 1)[0] + "\\n\\n… ادامه تغییرات در صفحه رسمی GitHub"\n    changes = html.escape(raw_changes)
     return "\n".join([
         "━━━━━━━━━━━━━━━━━━",
         f"🚀 <b>NIFIEX  |  {html.escape(project)}</b>",
