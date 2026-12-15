@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,11 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 API = f"https://api.github.com/repos/{REPO}/releases"
 STATE_FILE = Path("data/sent_releases.json")
 MAX_UPLOAD_BYTES = 49 * 1024 * 1024
+# Start at the newest official (non-pre-release) version available when this
+# publisher was configured. Releases newer than it, including pre-releases,
+# are included; older archive releases are ignored.
+INITIAL_BASELINE_RELEASE_ID = "430414641"  # v2.3.15
+APK_ORDER = ("universal", "arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 SESSION = requests.Session()
 SESSION.headers.update({
     "Accept": "application/vnd.github+json",
@@ -67,8 +73,11 @@ def get_releases():
 
 def load_state():
     if not STATE_FILE.exists():
-        return {"sent_ids": []}
-    return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return {"sent_ids": [], "baseline_release_id": INITIAL_BASELINE_RELEASE_ID}
+    state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    state.setdefault("sent_ids", [])
+    state.setdefault("baseline_release_id", INITIAL_BASELINE_RELEASE_ID)
+    return state
 
 
 def save_state(state):
@@ -79,49 +88,93 @@ def save_state(state):
     )
 
 
+def baseline_window(releases, state):
+    baseline_id = str(state.get("baseline_release_id") or INITIAL_BASELINE_RELEASE_ID)
+    baseline_index = next(
+        (i for i, release in enumerate(releases) if str(release.get("id")) == baseline_id),
+        None,
+    )
+    if baseline_index is None:
+        # If GitHub no longer returns the configured baseline, use the latest
+        # official release rather than accidentally publishing the full archive.
+        baseline_index = next(
+            (i for i, release in enumerate(releases) if not release.get("prerelease")),
+            0,
+        )
+        baseline_id = str(releases[baseline_index]["id"])
+        state["baseline_release_id"] = baseline_id
+    return releases[:baseline_index + 1]
+
+
+def ordered_apk_assets(release):
+    # Publish only the regular APK builds shown in the channel's desired list.
+    # Skip F-Droid duplicates, signatures, public keys and source archives.
+    assets = [
+        asset for asset in release.get("assets", [])
+        if (asset.get("name") or "").endswith(".apk")
+        and "-fdroid_" not in (asset.get("name") or "")
+    ]
+
+    def order(asset):
+        name = (asset.get("name") or "").lower()
+        for index, architecture in enumerate(APK_ORDER):
+            if name.endswith(f"_{architecture}.apk"):
+                return (index, name)
+        return (len(APK_ORDER), name)
+
+    return sorted(assets, key=order)
+
+
 def release_message(release):
     name = html.escape(release.get("name") or release.get("tag_name") or "بدون عنوان")
     tag = html.escape(release.get("tag_name") or "")
-    kind = "🧪 Pre-release / آزمایشی" if release.get("prerelease") else "✅ Stable / رسمی"
+    kind = "🧪 نسخه آزمایشی (Pre-release)" if release.get("prerelease") else "✅ نسخه رسمی (Stable)"
     published = html.escape(release.get("published_at") or release.get("created_at") or "نامشخص")
     url = html.escape(release.get("html_url") or "", quote=True)
     body = (release.get("body") or "").strip()
     if not body:
         body = "برای این نسخه توضیحات یا Changelog ثبت نشده است."
     body = html.escape(body)
-    assets = release.get("assets", [])
+    apk_assets = ordered_apk_assets(release)
+
     return "\n".join([
-        "🚀 <b>NIFIEX | v2rayNG UPDATE</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "🚀 <b>NIFIEX  |  v2rayNG</b>",
+        "📢 <b>انتشار نسخه جدید</b>",
+        "━━━━━━━━━━━━━━━━━━",
         "",
         f"📦 <b>{name}</b>",
-        f"🏷 نسخه: <code>{tag}</code>",
-        f"🔖 نوع انتشار: {kind}",
-        f"🗓 تاریخ انتشار: {published}",
+        f"🏷 <b>Version:</b> <code>{tag}</code>",
+        f"🔖 <b>وضعیت انتشار:</b> {kind}",
+        f"🗓 <b>تاریخ:</b> {published}",
         "",
-        "📝 <b>توضیحات و تغییرات نسخه:</b>",
+        "📝 <b>تغییرات این نسخه:</b>",
         body,
         "",
-        f"📁 تعداد فایل‌های ضمیمه: <b>{len(assets)}</b>",
-        f'<a href="{url}">صفحه رسمی این انتشار در GitHub</a>',
+        f"📲 <b>تعداد فایل‌های APK:</b> {len(apk_assets)}",
+        f'🔗 <a href="{url}">مشاهده انتشار در GitHub</a>',
         "",
-        "⬇️ <b>فایل‌های انتشار در پیام‌های بعدی ارسال می‌شوند.</b>",
+        "⬇️ <b>فایل‌های نصب در پیام‌های بعدی، به‌ترتیب معماری ارسال می‌شوند.</b>",
+        "━━━━━━━━━━━━━━━━━━",
     ])
 
 
-def send_asset(asset):
-    name = asset.get("name") or "release-asset"
+def send_asset(asset, release):
+    name = asset.get("name") or "release.apk"
     url = asset.get("browser_download_url")
     size = int(asset.get("size") or 0)
+    version = html.escape(release.get("tag_name") or "")
     if not url:
-        send_text(f"⚠️ <b>{html.escape(name)}</b>\nلینک دانلود در اطلاعات GitHub موجود نیست.")
+        send_text(f"⚠️ لینک دانلود فایل <code>{html.escape(name)}</code> موجود نیست.")
         return
 
     if size > MAX_UPLOAD_BYTES:
         send_text(
             f"📎 <b>{html.escape(name)}</b>\n"
+            f"نسخه: <code>{version}</code>\n"
             f"حجم: {size / (1024 * 1024):.1f} MB\n"
             "این فایل از محدودیت آپلود مستقیم بزرگ‌تر است؛ لینک رسمی دانلود:\n"
-            f'<a href="{html.escape(url, quote=True)}">دانلود از GitHub</a>'
+            f'<a href="{html.escape(url, quote=True)}">دانلود APK</a>'
         )
         return
 
@@ -133,14 +186,15 @@ def send_asset(asset):
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if chunk:
                         out.write(chunk)
+        caption = f"📱 v2rayNG {version}\n📦 {name}"
         with temp_path.open("rb") as file_obj:
             telegram("sendDocument", {
                 "chat_id": CHAT_ID,
-                "caption": name[:900],
+                "caption": caption[:900],
             }, files={"document": (name, file_obj)})
     finally:
         temp_path.unlink(missing_ok=True)
-    time.sleep(0.7)
+    time.sleep(0.8)
 
 
 def main():
@@ -151,20 +205,21 @@ def main():
         print("No releases found.")
         return
 
-    # On first run, start with the latest release to avoid flooding the channel.
-    if not sent_ids:
-        pending = [releases[0]]
-        print(f"First run: bootstrapping with {releases[0].get('tag_name')}")
-    else:
-        pending = [r for r in releases if str(r["id"]) not in sent_ids]
-        pending.reverse()
+    eligible = baseline_window(releases, state)
+    pending = [r for r in eligible if str(r["id"]) not in sent_ids]
+    pending.reverse()  # oldest to newest, with each release kept together
+
+    if not pending:
+        print("No new releases to publish.")
+        return
 
     for release in pending:
         rid = str(release["id"])
         print(f"Publishing {release.get('tag_name')} (prerelease={release.get('prerelease')})")
+        # First send the release announcement/changelog, then its APK files.
         send_text(release_message(release))
-        for asset in release.get("assets", []):
-            send_asset(asset)
+        for asset in ordered_apk_assets(release):
+            send_asset(asset, release)
         sent_ids.add(rid)
         state["sent_ids"] = sorted(sent_ids, key=int)
         save_state(state)
