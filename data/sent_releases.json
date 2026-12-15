@@ -10,7 +10,30 @@
       "470226986",
       "480187713"
     ],
-    "2dust/v2rayN": [],
+    "2dust/v2rayN": [
+      "453404419",
+      "454377195"
+    ],
     "hiddify/hiddify-app": []
+  },
+  "sent_assets": {
+    "2dust/v2rayN": {
+      "460086121": [
+        "v2rayN-windows-64-desktop-aot.zip",
+        "v2rayN-windows-64-desktop.exe",
+        "v2rayN-windows-64-desktop.zip",
+        "v2rayN-windows-64-WebAPI-update.zip",
+        "v2rayN-windows-64-WebAPI.zip",
+        "v2rayN-windows-64.exe",
+        "v2rayN-windows-64.zip",
+        "v2rayN-windows-86-desktop.exe",
+        "v2rayN-windows-86-desktop.zip",
+        "v2rayN-windows-86.exe",
+        "v2rayN-windows-86.zip",
+        "v2rayN-windows-arm64-desktop-aot.zip",
+        "v2rayN-windows-arm64-desktop.exe",
+        "v2rayN-windows-arm64-desktop.zip"
+      ]
+    }
   }
 }
