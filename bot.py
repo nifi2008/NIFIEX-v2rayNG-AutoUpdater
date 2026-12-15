@@ -29,10 +29,9 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 if GITHUB_TOKEN:
     REQUEST.headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
+# Only publish v2rayNG. v2rayN and Hiddify are intentionally disabled.
 REPOSITORIES = [
     {"repo": "2dust/v2rayNG", "label": "v2rayNG", "baseline_id": "430414641"},
-    {"repo": "2dust/v2rayN", "label": "v2rayN", "baseline_id": "409455931"},
-    {"repo": "hiddify/hiddify-app", "label": "Hiddify", "baseline_id": "451019232"},
 ]
 APK_ORDER = ("universal", "arm64-v8a", "armeabi-v7a", "arm7", "x86", "x86_64")
 
