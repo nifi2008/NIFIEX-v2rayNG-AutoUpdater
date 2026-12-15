@@ -1,6 +1,9 @@
 name: NIFIEX VPN Releases to Telegram
 
 on:
+  push:
+    paths:
+      - "bot.py"
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
