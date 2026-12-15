@@ -1,23 +1,18 @@
-import asyncio
 import html
 import json
 import os
-import re
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import requests
-from telethon import TelegramClient
-from telethon.sessions import StringSession
 
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-API_ID = int(os.environ["TELEGRAM_API_ID"])
-API_HASH = os.environ["TELEGRAM_API_HASH"]
-SESSION_STRING = os.environ["TELEGRAM_SESSION_STRING"]
+BOT_API_BASE = os.getenv("TELEGRAM_BOT_API_BASE", "http://127.0.0.1:8081").rstrip("/")
 STATE_FILE = Path("data/sent_releases.json")
-MAX_TELEGRAM_BYTES = 2 * 1024 * 1024 * 1024
+MAX_UPLOAD_BYTES = 2_000_000_000
 REQUEST = requests.Session()
 REQUEST.headers.update({
     "Accept": "application/vnd.github+json",
@@ -25,29 +20,58 @@ REQUEST.headers.update({
     "User-Agent": "NIFIEX-Multi-VPN-Release-Publisher",
 })
 
-# Only releases newer than each repository's latest stable baseline are queued.
-# Existing v2rayNG history is retained to avoid reposting what was already sent.
 REPOSITORIES = [
-    {
-        "repo": "2dust/v2rayNG",
-        "label": "v2rayNG",
-        "baseline_id": "430414641",  # 2.3.15
-        "kind": "android",
-    },
-    {
-        "repo": "2dust/v2rayN",
-        "label": "v2rayN",
-        "baseline_id": "409455931",  # 7.25.6
-        "kind": "desktop",
-    },
-    {
-        "repo": "hiddify/hiddify-app",
-        "label": "Hiddify",
-        "baseline_id": "451019232",  # v5.9.15
-        "kind": "multi",
-    },
+    {"repo": "2dust/v2rayNG", "label": "v2rayNG", "baseline_id": "430414641"},
+    {"repo": "2dust/v2rayN", "label": "v2rayN", "baseline_id": "409455931"},
+    {"repo": "hiddify/hiddify-app", "label": "Hiddify", "baseline_id": "451019232"},
 ]
 APK_ORDER = ("universal", "arm64-v8a", "armeabi-v7a", "arm7", "x86", "x86_64")
+
+
+def bot_api(method: str) -> str:
+    return f"{BOT_API_BASE}/bot{BOT_TOKEN}/{method}"
+
+
+def api_result(response: requests.Response) -> dict:
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram Bot API error: {payload}")
+    return payload
+
+
+def send_message(text: str) -> None:
+    while text:
+        part = text[:3900]
+        if len(text) > 3900:
+            split_at = part.rfind("\n")
+            if split_at > 1000:
+                part = part[:split_at]
+        response = REQUEST.post(
+            bot_api("sendMessage"),
+            json={
+                "chat_id": CHAT_ID,
+                "text": part,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=90,
+        )
+        api_result(response)
+        text = text[len(part):]
+        if text:
+            time.sleep(0.7)
+
+
+def send_document(path: str, caption: str) -> None:
+    with open(path, "rb") as file_handle:
+        response = REQUEST.post(
+            bot_api("sendDocument"),
+            data={"chat_id": CHAT_ID, "caption": caption[:900]},
+            files={"document": (Path(path).name, file_handle, "application/octet-stream")},
+            timeout=(60, 3600),
+        )
+    api_result(response)
 
 
 def get_releases(repo: str) -> list[dict[str, Any]]:
@@ -74,7 +98,6 @@ def load_state():
     if not STATE_FILE.exists():
         return {"sent": {}}
     raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    # Migrate the previous single-repository state format.
     if isinstance(raw.get("sent_ids"), list):
         return {"sent": {"2dust/v2rayNG": [str(x) for x in raw["sent_ids"]]}}
     raw.setdefault("sent", {})
@@ -83,20 +106,12 @@ def load_state():
 
 def save_state(state):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(
-        json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def releases_after_baseline(releases, baseline_id, repo):
-    index = next(
-        (i for i, item in enumerate(releases) if str(item["id"]) == str(baseline_id)),
-        None,
-    )
+    index = next((i for i, item in enumerate(releases) if str(item["id"]) == str(baseline_id)), None)
     if index is None:
-        # Fail closed: do not accidentally publish the entire archive if the
-        # configured stable baseline disappeared from the public API.
         stable = next((i for i, item in enumerate(releases) if not item["prerelease"]), None)
         if stable is None:
             raise RuntimeError(f"Could not locate stable baseline for {repo}")
@@ -113,10 +128,8 @@ def is_publishable_asset(asset):
         return False
     if name.startswith(("v2rayn-public-key", "public-key")):
         return False
-    if name.endswith((".apk", ".zip", ".exe", ".msix", ".deb", ".rpm", ".dmg",
-                      ".pkg", ".ipa", ".appimage", ".tar.gz", ".7z")):
-        return True
-    return False
+    return name.endswith((".apk", ".zip", ".exe", ".msix", ".msi", ".deb", ".rpm",
+                         ".dmg", ".pkg", ".ipa", ".appimage", ".tar.gz", ".7z"))
 
 
 def asset_sort_key(asset, repo):
@@ -126,13 +139,10 @@ def asset_sort_key(asset, repo):
             if name.endswith(f"_{arch}.apk") and "-fdroid_" not in name:
                 return (i, name)
         return (99, name)
-    # Platform-oriented order for desktop and multi-platform projects.
     priorities = [
-        ("android", 0), (".apk", 0),
-        ("windows", 1), (".exe", 1), (".msix", 1),
-        ("linux", 2), (".appimage", 2), (".deb", 2), (".rpm", 2),
-        ("macos", 3), (".dmg", 3), (".pkg", 3),
-        ("ios", 4), (".ipa", 4),
+        ("android", 0), (".apk", 0), ("windows", 1), (".exe", 1), (".msix", 1),
+        (".msi", 1), ("linux", 2), (".appimage", 2), (".deb", 2), (".rpm", 2),
+        ("macos", 3), (".dmg", 3), (".pkg", 3), ("ios", 4), (".ipa", 4),
     ]
     for token, priority in priorities:
         if token in name:
@@ -146,12 +156,14 @@ def release_message(project, release, assets):
     status = "🧪 نسخه آزمایشی (Pre-release)" if release.get("prerelease") else "✅ نسخه رسمی (Stable)"
     date = html.escape(release.get("published_at") or release.get("created_at") or "نامشخص")
     url = html.escape(release.get("html_url") or "", quote=True)
-    raw_changes = (release.get("body") or "").strip() or "توضیحات تغییرات برای این نسخه ثبت نشده است."\n    if len(raw_changes) > 2400:\n        raw_changes = raw_changes[:2400].rsplit("\\n", 1)[0] + "\\n\\n… ادامه تغییرات در صفحه رسمی GitHub"\n    changes = html.escape(raw_changes)
+    raw_changes = (release.get("body") or "").strip() or "توضیحات تغییرات برای این نسخه ثبت نشده است."
+    if len(raw_changes) > 2400:
+        raw_changes = raw_changes[:2400].rsplit("\n", 1)[0] + "\n\n… ادامه تغییرات در صفحه رسمی GitHub"
+    changes = html.escape(raw_changes)
     return "\n".join([
         "━━━━━━━━━━━━━━━━━━",
-        f"🚀 <b>NIFIEX  |  {html.escape(project)}</b>",
+        f"🚀 <b>NIFIEX | {html.escape(project)}</b>",
         "📢 <b>انتشار نسخه جدید</b>",
-        "━━━━━━━━━━━━━━━━━━",
         "",
         f"📦 <b>{title}</b>",
         f"🏷 <b>Version:</b> <code>{tag}</code>",
@@ -161,42 +173,23 @@ def release_message(project, release, assets):
         "📝 <b>تغییرات این نسخه:</b>",
         changes,
         "",
-        f"📁 <b>تعداد فایل‌های قابل دریافت:</b> {len(assets)}",
-        f'🔗 <a href="{url}">صفحه رسمی انتشار در GitHub</a>',
+        f"📁 <b>تعداد فایل‌ها:</b> {len(assets)}",
+        f'<a href="{url}">صفحه رسمی انتشار در GitHub</a>',
         "",
         "⬇️ فایل‌های این نسخه در پیام‌های مستقل بعدی ارسال می‌شوند.",
         "━━━━━━━━━━━━━━━━━━",
     ])
 
 
-async def send_long_message(client, entity, message):
-    while message:
-        part = message[:3900]
-        if len(message) > 3900:
-            split_at = part.rfind("\n")
-            if split_at > 1000:
-                part = part[:split_at]
-        await client.send_message(entity, part, parse_mode="html", link_preview=False)
-        message = message[len(part):]
-        if message:
-            await asyncio.sleep(0.7)
-
-
-async def download_and_send(client, entity, asset, project, version):
+def download_and_send(asset, project, version):
     name = asset.get("name") or "release-file"
     url = asset.get("browser_download_url")
     size = int(asset.get("size") or 0)
     if not url:
-        await client.send_message(entity, f"⚠️ لینک فایل {html.escape(name)} در GitHub موجود نیست.")
+        send_message(f"⚠️ لینک فایل {html.escape(name)} در GitHub موجود نیست.")
         return
-    if size > MAX_TELEGRAM_BYTES:
-        await client.send_message(
-            entity,
-            f"⚠️ فایل <code>{html.escape(name)}</code> از سقف ۲ گیگابایت بیشتر است؛ "
-            f'<a href="{html.escape(url, quote=True)}">لینک رسمی دانلود</a>',
-            parse_mode="html",
-            link_preview=False,
-        )
+    if size > MAX_UPLOAD_BYTES:
+        send_message(f"⚠️ فایل <code>{html.escape(name)}</code> از سقف ۲ گیگابایت بیشتر است؛\n{html.escape(url)}")
         return
 
     suffix = Path(name).suffix or ".bin"
@@ -204,70 +197,59 @@ async def download_and_send(client, entity, asset, project, version):
     try:
         with tempfile.NamedTemporaryFile(prefix="nifiex_", suffix=suffix, delete=False) as temp:
             temp_name = temp.name
-            with REQUEST.get(url, stream=True, timeout=(45, 600)) as response:
+            with REQUEST.get(url, stream=True, timeout=(45, 900)) as response:
                 response.raise_for_status()
                 for chunk in response.iter_content(chunk_size=1024 * 1024):
                     if chunk:
                         temp.write(chunk)
         actual_size = os.path.getsize(temp_name)
-        if actual_size > MAX_TELEGRAM_BYTES:
+        if actual_size > MAX_UPLOAD_BYTES:
             raise RuntimeError(f"{name} exceeds Telegram's 2 GB upload limit")
-        caption = f"📦 {project} | {version}\n📄 {name}"
-        await client.send_file(
-            entity,
-            temp_name,
-            caption=caption[:900],
-            force_document=True,
-            part_size_kb=512,
-        )
+        send_document(temp_name, f"📦 {project} | {version}\n📄 {name}")
+        print(f"Uploaded {name} ({actual_size} bytes)")
     finally:
         if temp_name and os.path.exists(temp_name):
             os.remove(temp_name)
-    await asyncio.sleep(1)
+    time.sleep(1)
 
 
-async def main():
+def main():
+    # Verify the local Bot API server and bot token before checking releases.
+    me = api_result(REQUEST.get(bot_api("getMe"), timeout=30)).get("result", {})
+    print(f"Using Telegram bot @{me.get('username', 'unknown')}")
     state = load_state()
-    entity_id = int(CHAT_ID) if CHAT_ID.lstrip("-").isdigit() else CHAT_ID
-    client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    await client.connect()
-    try:
-        if not await client.is_user_authorized():
-            raise RuntimeError("Telegram session is not authorized. Regenerate TELEGRAM_SESSION_STRING.")
-        entity = await client.get_entity(entity_id)
+    queue = []
 
-        queue = []
-        for config in REPOSITORIES:
-            repo = config["repo"]
-            releases = get_releases(repo)
-            sent_ids = set(str(x) for x in state["sent"].get(repo, []))
-            candidates = releases_after_baseline(releases, config["baseline_id"], repo)
-            for release in candidates:
-                rid = str(release["id"])
-                if rid in sent_ids:
-                    continue
-                assets = [a for a in release.get("assets", []) if is_publishable_asset(a)]
-                if repo == "2dust/v2rayNG":
-                    assets = [a for a in assets if a["name"].endswith(".apk") and "-fdroid_" not in a["name"]]
-                assets.sort(key=lambda a: asset_sort_key(a, repo))
-                queue.append((release.get("published_at") or "", config, release, assets))
+    for config in REPOSITORIES:
+        repo = config["repo"]
+        releases = get_releases(repo)
+        sent_ids = set(str(x) for x in state["sent"].get(repo, []))
+        candidates = releases_after_baseline(releases, config["baseline_id"], repo)
+        for release in candidates:
+            rid = str(release["id"])
+            if rid in sent_ids:
+                continue
+            assets = [a for a in release.get("assets", []) if is_publishable_asset(a)]
+            if repo == "2dust/v2rayNG":
+                assets = [a for a in assets if a["name"].lower().endswith(".apk") and "-fdroid_" not in a["name"].lower()]
+            assets.sort(key=lambda a: asset_sort_key(a, repo))
+            queue.append((release.get("published_at") or "", config, release, assets))
 
-        queue.sort(key=lambda item: item[0])  # oldest release first across all projects
-        for _, config, release, assets in queue:
-            repo = config["repo"]
-            version = release.get("tag_name") or ""
-            print(f"Publishing {config['label']} {version}; assets={len(assets)}")
-            await send_long_message(client, entity, release_message(config["label"], release, assets))
-            for asset in assets:
-                await download_and_send(client, entity, asset, config["label"], version)
-            state["sent"].setdefault(repo, []).append(str(release["id"]))
-            state["sent"][repo] = sorted(set(state["sent"][repo]), key=int)
-            save_state(state)
-            await asyncio.sleep(1)
-        print(f"Completed. Releases tracked: {sum(len(v) for v in state['sent'].values())}")
-    finally:
-        await client.disconnect()
+    queue.sort(key=lambda item: item[0])
+    for _, config, release, assets in queue:
+        repo = config["repo"]
+        version = release.get("tag_name") or ""
+        print(f"Publishing {config['label']} {version}; assets={len(assets)}")
+        send_message(release_message(config["label"], release, assets))
+        for asset in assets:
+            download_and_send(asset, config["label"], version)
+        state["sent"].setdefault(repo, []).append(str(release["id"]))
+        state["sent"][repo] = sorted(set(state["sent"][repo]), key=int)
+        save_state(state)
+        time.sleep(1)
+
+    print(f"Completed. Releases tracked: {sum(len(v) for v in state['sent'].values())}")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
