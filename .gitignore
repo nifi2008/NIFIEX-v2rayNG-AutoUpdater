@@ -1,1 +1,3 @@
-asset.tmp\n__pycache__/\n.venv/\n
+asset.tmp
+__pycache__/
+.venv/
