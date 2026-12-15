@@ -63,15 +63,43 @@ def send_message(text: str) -> None:
             time.sleep(0.7)
 
 
-def send_document(path: str, caption: str) -> None:
+def send_document(path: str, original_name: str, caption: str) -> None:
+    # Preserve the exact GitHub asset filename; the local tempfile name is never exposed.
     with open(path, "rb") as file_handle:
         response = REQUEST.post(
             bot_api("sendDocument"),
             data={"chat_id": CHAT_ID, "caption": caption[:900]},
-            files={"document": (Path(path).name, file_handle, "application/octet-stream")},
+            files={"document": (original_name, file_handle, "application/octet-stream")},
             timeout=(60, 3600),
         )
     api_result(response)
+
+
+def send_document_group(files_to_send: list[tuple[str, str]], project: str, version: str) -> None:
+    # Telegram media groups support up to 10 documents in one album.
+    media = []
+    opened = []
+    uploads = {}
+    try:
+        for index, (path, original_name) in enumerate(files_to_send):
+            handle = open(path, "rb")
+            opened.append(handle)
+            attach_name = f"file{index}"
+            item = {"type": "document", "media": f"attach://{attach_name}"}
+            if index == 0:
+                item["caption"] = f"📦 {project} | {version}\\n📁 {len(files_to_send)} فایل پیوست"
+            media.append(item)
+            uploads[attach_name] = (original_name, handle, "application/octet-stream")
+        response = REQUEST.post(
+            bot_api("sendMediaGroup"),
+            data={"chat_id": CHAT_ID, "media": json.dumps(media, ensure_ascii=False)},
+            files=uploads,
+            timeout=(60, 3600),
+        )
+        api_result(response)
+    finally:
+        for handle in opened:
+            handle.close()
 
 
 def get_releases(repo: str) -> list[dict[str, Any]]:
@@ -176,21 +204,21 @@ def release_message(project, release, assets):
         f"📁 <b>تعداد فایل‌ها:</b> {len(assets)}",
         f'<a href="{url}">صفحه رسمی انتشار در GitHub</a>',
         "",
-        "⬇️ فایل‌های این نسخه در پیام‌های مستقل بعدی ارسال می‌شوند.",
+        "⬇️ فایل‌های این نسخه پس از این معرفی، به‌صورت آلبوم و در کنار هم ارسال می‌شوند.",
         "━━━━━━━━━━━━━━━━━━",
     ])
 
 
-def download_and_send(asset, project, version):
+def download_asset(asset):
     name = asset.get("name") or "release-file"
     url = asset.get("browser_download_url")
     size = int(asset.get("size") or 0)
     if not url:
-        send_message(f"⚠️ لینک فایل {html.escape(name)} در GitHub موجود نیست.")
-        return
+        print(f"Skipping {name}: GitHub download URL is missing")
+        return None
     if size > MAX_UPLOAD_BYTES:
-        send_message(f"⚠️ فایل <code>{html.escape(name)}</code> از سقف ۲ گیگابایت بیشتر است؛\n{html.escape(url)}")
-        return
+        print(f"Skipping {name}: exceeds Telegram's 2 GB upload limit")
+        return None
 
     suffix = Path(name).suffix or ".bin"
     temp_name = None
@@ -205,12 +233,37 @@ def download_and_send(asset, project, version):
         actual_size = os.path.getsize(temp_name)
         if actual_size > MAX_UPLOAD_BYTES:
             raise RuntimeError(f"{name} exceeds Telegram's 2 GB upload limit")
-        send_document(temp_name, f"📦 {project} | {version}\n📄 {name}")
-        print(f"Uploaded {name} ({actual_size} bytes)")
-    finally:
+        print(f"Downloaded {name} ({actual_size} bytes)")
+        return (temp_name, name)
+    except Exception:
         if temp_name and os.path.exists(temp_name):
             os.remove(temp_name)
-    time.sleep(1)
+        raise
+
+
+def download_and_send_assets(assets, project, version):
+    downloaded = []
+    try:
+        for asset in assets:
+            item = download_asset(asset)
+            if item:
+                downloaded.append(item)
+
+        if not downloaded:
+            return
+
+        if len(downloaded) == 1:
+            path, original_name = downloaded[0]
+            send_document(path, original_name, f"📦 {project} | {version}\\n📄 {original_name}")
+        else:
+            # Split only when necessary: Telegram allows at most 10 documents per album.
+            for offset in range(0, len(downloaded), 10):
+                send_document_group(downloaded[offset:offset + 10], project, version)
+                time.sleep(1)
+    finally:
+        for path, _ in downloaded:
+            if os.path.exists(path):
+                os.remove(path)
 
 
 def main():
@@ -241,8 +294,7 @@ def main():
         version = release.get("tag_name") or ""
         print(f"Publishing {config['label']} {version}; assets={len(assets)}")
         send_message(release_message(config["label"], release, assets))
-        for asset in assets:
-            download_and_send(asset, config["label"], version)
+        download_and_send_assets(assets, config["label"], version)
         state["sent"].setdefault(repo, []).append(str(release["id"]))
         state["sent"][repo] = sorted(set(state["sent"][repo]), key=int)
         save_state(state)
