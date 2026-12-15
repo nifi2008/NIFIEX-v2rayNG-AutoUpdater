@@ -150,19 +150,26 @@ def send_document_file(path: str, original_name: str, project: str, version: str
     api_result(response)
 
 
-def send_release_assets(assets: list[dict], project: str, version: str) -> None:
-    if not assets:
-        send_message("⚠️ برای این نسخه فایل قابل‌ارسالی پیدا نشد.")
+def send_release_assets(
+    assets: list[dict],
+    project: str,
+    version: str,
+    already_sent: set[str],
+    mark_sent,
+) -> None:
+    remaining = [asset for asset in assets if asset.get("name") not in already_sent]
+    if not remaining:
+        print(f"All assets for {project} {version} were already sent")
         return
 
     send_message(
         f"🚀 <b>شروع ارسال فایل‌های {html.escape(project)}</b>\n"
         f"📦 نسخه: <code>{html.escape(version)}</code>\n"
-        f"📁 تعداد فایل‌ها: <b>{len(assets)}</b>\n"
+        f"📁 فایل‌های باقی‌مانده: <b>{len(remaining)}</b>\n"
         "⏳ فایل‌ها به‌ترتیب و هرکدام در یک پیام مستقل ارسال می‌شوند."
     )
 
-    for index, asset in enumerate(assets, start=1):
+    for index, asset in enumerate(remaining, start=1):
         name = asset.get("name") or "release-file"
         size = int(asset.get("size") or 0)
         print(f"Sending {index}/{len(assets)}: {name} ({size} bytes)")
@@ -177,11 +184,14 @@ def send_release_assets(assets: list[dict], project: str, version: str) -> None:
             finally:
                 if os.path.exists(path):
                     os.remove(path)
+        # Persist each successful file immediately. If a later upload fails,
+        # the next run resumes at the first unsent asset instead of duplicating files.
+        mark_sent(name)
         time.sleep(1.2)
 
     send_message(
-        f"✅ <b>ارسال نسخه {html.escape(version)} از {html.escape(project)} تمام شد.</b>\n"
-        f"📨 {len(assets)} فایل در پیام‌های جداگانه ارسال شد."
+        f"✅ <b>ارسال فایل‌های نسخه {html.escape(version)} از {html.escape(project)} تمام شد.</b>\n"
+        f"📨 {len(remaining)} فایل در پیام‌های جداگانه ارسال شد."
     )
 
 
@@ -353,6 +363,7 @@ def main():
     print(f"Using Telegram bot @{me.get('username', 'unknown')}")
 
     state = load_state()
+    state.setdefault("sent_assets", {})
     cache = load_cache()
     queue = []
 
@@ -392,12 +403,25 @@ def main():
         project = config["label"]
         print(f"Publishing {project} {version}; assets={len(assets)}")
 
-        send_message(release_message(project, release, assets))
-        send_release_assets(assets, project, version)
+        release_id = str(release["id"])
+        sent_by_release = state["sent_assets"].setdefault(repo, {})
+        already_sent = set(sent_by_release.get(release_id, []))
 
-        # A release is marked as sent only after every file has been accepted by Telegram.
-        state["sent"].setdefault(repo, []).append(str(release["id"]))
+        if release_id not in set(str(x) for x in state["sent"].get(repo, [])):
+            send_message(release_message(project, release, assets))
+
+        def mark_asset_sent(asset_name):
+            sent_by_release.setdefault(release_id, [])
+            if asset_name not in sent_by_release[release_id]:
+                sent_by_release[release_id].append(asset_name)
+            save_state(state)
+
+        send_release_assets(assets, project, version, already_sent, mark_asset_sent)
+
+        # Mark the release complete only after every eligible file has been sent.
+        state["sent"].setdefault(repo, []).append(release_id)
         state["sent"][repo] = sorted(set(state["sent"][repo]), key=int)
+        sent_by_release.pop(release_id, None)
         save_state(state)
         time.sleep(1.5)
 
