@@ -19,6 +19,9 @@ REQUEST.headers.update({
     "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "NIFIEX-Multi-VPN-Release-Publisher",
 })
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
+if GITHUB_TOKEN:
+    REQUEST.headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
 
 REPOSITORIES = [
     {"repo": "2dust/v2rayNG", "label": "v2rayNG", "baseline_id": "430414641"},
